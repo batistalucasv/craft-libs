@@ -147,7 +147,10 @@ impl Strip<'_> {
                 let kept = self.press(batch, key, &input, repeat, at);
                 // The canvas's Space keeps its text from every field, as a claim does.
                 let canvas = batch.presses.get(pushed).is_some_and(|press| press.canvas);
-                batch.last_press = Some(LastPress {
+                // Cmd and Ctrl chords (except Windows AltGr, Ctrl+Alt, and IME-committed presses) never type text, so a
+                // following `Event::Text` in the same frame is separate typing rather than this press's character.
+                let non_typing_cmd = (input.mods.cmd || (input.mods.ctrl && !input.mods.alt)) && !arrival.ime_next;
+                batch.last_press = (!non_typing_cmd).then_some(LastPress {
                     input,
                     pressed: (batch.presses.len() > pushed).then_some(pushed),
                     // A mnemonic's text (a plain letter on the focused bar) is no field's typing.

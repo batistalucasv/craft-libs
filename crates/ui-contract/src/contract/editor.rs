@@ -35,6 +35,24 @@ pub enum EditorStep<S> {
     Command(S, Fired),
 }
 
+impl<S> EditorStep<S> {
+    /// Merges placed editor inputs with fired commands in event arrival order (`Order = (place, sub_order)`).
+    ///
+    /// Commands without an event place (menu picks, palette activations) come after all placed events.
+    pub fn interleave(
+        inputs: impl IntoIterator<Item = ((usize, u8), EditorInput)>,
+        commands: impl IntoIterator<Item = (S, Fired)>,
+    ) -> Vec<EditorStep<S>> {
+        let mut steps: Vec<(Order, EditorStep<S>)> = inputs.into_iter().map(|(order, input)| (order, EditorStep::Input(input))).collect();
+        for (command, fired) in commands {
+            steps.push((fired.place.map_or((usize::MAX, 3), |place| (place, 2)), EditorStep::Command(command, fired)));
+        }
+        // A stable sort: the steps of one place keep the order they were taken in.
+        steps.sort_by_key(|(order, _)| *order);
+        steps.into_iter().map(|(_, step)| step).collect()
+    }
+}
+
 /// The editor part as step 8b set it up, for `editor_state`.
 pub(crate) struct EditorInfo {
     pub widget: egui::Id,
@@ -255,19 +273,24 @@ impl<C: Component> Cx<'_, C> {
         std::mem::take(&mut self.core.editor_inputs).into_iter().map(|(_, input)| input)
     }
 
+    /// The editor part's inputs of this pass, each with its order key (`(event_place, sub_order)`) among the pass's
+    /// events, in arrival order. Call it in `update` in place of [`editor_input`](Self::editor_input) when
+    /// interleaving app-scope commands fired in the same pass.
+    pub fn placed_editor_inputs(&mut self) -> impl Iterator<Item = ((usize, u8), EditorInput)> + '_ {
+        std::mem::take(&mut self.core.editor_inputs).into_iter()
+    }
+
     /// The editor part's inputs of this pass and the commands of set `S` routed to this component, as one stream in the
     /// order their events arrived: a command a key fired comes between the inputs typed before and after its chord, so
     /// an editor that Cmd+Enter ends applies none of the frame's typing after it. A command of no one key event (a menu
     /// pick, the palette) comes last. Call it in `update` in place of `editor_input` and `take_command`.
     pub fn editor_steps<S: CommandSet>(&mut self) -> Vec<EditorStep<S>> {
-        let mut steps: Vec<(Order, EditorStep<S>)> =
-            std::mem::take(&mut self.core.editor_inputs).into_iter().map(|(order, input)| (order, EditorStep::Input(input))).collect();
-        while let Some((command, fired)) = self.take_command::<S>() {
-            steps.push((fired.place.map_or((usize::MAX, 3), |place| (place, 2)), EditorStep::Command(command, fired)));
+        let inputs = std::mem::take(&mut self.core.editor_inputs);
+        let mut commands = Vec::new();
+        while let Some(pair) = self.take_command::<S>() {
+            commands.push(pair);
         }
-        // A stable sort: the steps of one place keep the order they were taken in.
-        steps.sort_by_key(|(order, _)| *order);
-        steps.into_iter().map(|(_, step)| step).collect()
+        EditorStep::interleave(inputs, commands)
     }
 
     /// Reports the editor's caret, visible lines, selection and undo state once per pass, from `update` or `paint`.

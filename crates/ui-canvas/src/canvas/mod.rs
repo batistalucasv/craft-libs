@@ -102,11 +102,11 @@ pub use navigator::NavigatorStyle;
 pub mod navigator_panel;
 
 use crate::contract::{
-    Bind, Common, Component, Container, ContainerProps, Cx, EditorHandle, Focus as _, NoValue, Outcome, PaintUi, PartsCx, Pointer as _, Props as _,
-    Role, Sizing,
+    Bind, Common, Component, Container, ContainerProps, Cx, EditorHandle, EditorStep, Focus as _, NoValue, Outcome, PaintUi, PartsCx, Pointer as _,
+    Props as _, Role, Sizing,
 };
 use crate::primitives::{EditorPurpose, ImeStamp};
-use crate::runtime::commands::{CommandSet as _, CommandState, Commands as _};
+use crate::runtime::commands::{CommandRef, CommandSet as _, CommandState, Commands as _, take_key_fired};
 use crate::runtime::env::{Env, Label};
 use crate::runtime::focus::{EditSet, KeyUse, NudgeMods};
 use crate::runtime::frame;
@@ -239,6 +239,8 @@ pub struct Canvas<'a> {
     editor_command_keys: bool,
     /// The editor part's inputs of this pass, taken once in `update`: `tool_pass` is built from a shared `Cx`.
     editor_input: Arc<[EditorInput]>,
+    /// Same inputs with their event order keys, for [`ToolPass::editor_steps`].
+    placed_inputs: Arc<[((usize, u8), EditorInput)]>,
     /// The rulers' units and zero point, published to the body in its [`CanvasSpace`].
     rulers: Option<CanvasRulers>,
     /// The zero point of the rulers given to `with_rulers`, which the space publishes in `rulers`.
@@ -339,6 +341,7 @@ impl<'a> Canvas<'a> {
             inactive_edits: EditSet::NONE,
             editor_command_keys: false,
             editor_input: Arc::from([]),
+            placed_inputs: Arc::from([]),
             pasteboard: PasteboardColor::Default,
             precise_cursors: false,
             rulers: None,
@@ -855,6 +858,7 @@ impl<'a> Canvas<'a> {
             document: self.document_size(),
             navigation: self.navigation,
             editor_input: self.editor_input.clone(),
+            placed_inputs: self.placed_inputs.clone(),
             editor: cx.editor_handle(),
             pasted: self.pasted.clone(),
         }
@@ -928,6 +932,8 @@ pub struct ToolPass {
     pub(crate) navigation: NavigationOptions,
     /// The editor part's inputs of this pass, in the order they arrived; the body applies them to its own document.
     pub editor_input: Arc<[EditorInput]>,
+    /// Same inputs with their event order keys, used by [`ToolPass::editor_steps`].
+    placed_inputs: Arc<[((usize, u8), EditorInput)]>,
     /// The editor part of this pass, through which the body reports its editor state; `None` without an editor.
     pub editor: Option<EditorHandle>,
     /// The text of the paste the editor part takes this pass (its [`EditorInput::Edit`] of
@@ -938,6 +944,21 @@ pub struct ToolPass {
 }
 
 impl ToolPass {
+    /// The editor part's inputs of this pass and the app-scope commands that keys fired in the same pass, as one
+    /// stream in the order their events arrived (`EditorStep::Input` and `EditorStep::Command`).
+    ///
+    /// A command a key fired comes between the inputs typed before and after its chord, so a shortcut that closes
+    /// the window or switches the active document stops later same-frame typing from reaching the editor. Key-fired
+    /// app commands taken here are marked delivered and omitted from the next `FrameOutput::fired`; `QuitCommand` and
+    /// non-key commands remain in `FrameOutput::fired`.
+    ///
+    /// When the editor part does not hold focus this pass, no app commands are taken and only the pass's inputs are
+    /// returned.
+    pub fn editor_steps(&self, ctx: &Context) -> Vec<EditorStep<CommandRef>> {
+        let commands = if self.editor.as_ref().is_some_and(EditorHandle::focused) { take_key_fired(ctx) } else { Vec::new() };
+        EditorStep::interleave(self.placed_inputs.iter().cloned(), commands.into_iter().map(|fired| (fired.command.clone(), fired)))
+    }
+
     /// Notes the input-method receipt between the stamps `before` and `after` for the canvas's editor part; true when the
     /// stamps prove the engine applied it.
     /// A canvas without an editor part notes nothing and proves nothing.
@@ -1052,8 +1073,10 @@ impl Component for Canvas<'_> {
 
     /// The view of this pass, kept for the body and `finish`.
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
-        // Taken once: `Cx::editor_input` empties the pass's inputs, and the body reads them from the `ToolPass`.
-        self.editor_input = cx.editor_input().collect::<Vec<_>>().into();
+        // Taken once: `Cx::placed_editor_inputs` empties the pass's inputs, and the body reads them from the `ToolPass`.
+        let placed: Vec<((usize, u8), EditorInput)> = cx.placed_editor_inputs().collect();
+        self.editor_input = placed.iter().map(|(_, input)| input.clone()).collect::<Vec<_>>().into();
+        self.placed_inputs = placed.into();
         self.pasted = match cx.clipboard().paste() {
             crate::runtime::pending::Pending::Ready(content) => content.text.clone(),
             _ => None,
