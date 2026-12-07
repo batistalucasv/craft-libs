@@ -146,20 +146,6 @@ fn what_is_asked_of_the_windowless_root_reaches_the_focused_document_window() {
     );
 }
 
-/// The framework's native options give the app a root that is never created as a window.
-#[cfg(feature = "app")]
-#[trial]
-fn the_native_options_of_a_windowless_app_have_no_root_window() {
-    use craft_behavior::placement::Defaults;
-    use craft_ui::shell::app::{AppSpec, native_options};
-    let spec = AppSpec::new("trial.windowless", "Trial", Defaults::new([800.0, 600.0], [200.0, 100.0])).windowless_root();
-    let options = native_options(&spec);
-    assert_eq!(options.root_viewport_mode, eframe::RootViewportMode::Windowless);
-    assert_eq!(options.viewport.visible, Some(false), "nothing reads the root's builder as a window to show");
-    let windowed = native_options(&AppSpec::new("trial.windowed", "Trial", Defaults::new([800.0, 600.0], [200.0, 100.0])));
-    assert_eq!(windowed.root_viewport_mode, eframe::RootViewportMode::Windowed, "windowless is opt-in");
-}
-
 /// An absorbing menu (and its companion bar) opened inside a document window closes on a primary click outside
 /// without passing that click through to the window behind it (wordcraft#8837).
 #[trial]
@@ -232,4 +218,18 @@ fn a_menu_inside_a_document_window_closes_on_an_outside_click() {
     assert!(node_by_label(&out, "Copy").is_none(), "clicking outside closes the context menu");
     assert!(node_by_label(&out, "Bold").is_none(), "the companion bar closes with the menu");
     assert_eq!(outside_clicks.get(), 0, "the outside click that dismissed the menu is absorbed");
+}
+
+/// The framework's native options give the app a root that is never created as a window.
+#[cfg(feature = "app")]
+#[trial]
+fn the_native_options_of_a_windowless_app_have_no_root_window() {
+    use craft_behavior::placement::Defaults;
+    use craft_ui::shell::app::{AppSpec, native_options};
+    let spec = AppSpec::new("trial.windowless", "Trial", Defaults::new([800.0, 600.0], [200.0, 100.0])).windowless_root();
+    let options = native_options(&spec);
+    assert_eq!(options.root_viewport_mode, eframe::RootViewportMode::Windowless);
+    assert_eq!(options.viewport.visible, Some(false), "nothing reads the root's builder as a window to show");
+    let windowed = native_options(&AppSpec::new("trial.windowed", "Trial", Defaults::new([800.0, 600.0], [200.0, 100.0])));
+    assert_eq!(windowed.root_viewport_mode, eframe::RootViewportMode::Windowed, "windowless is opt-in");
 }
