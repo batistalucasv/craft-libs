@@ -16,7 +16,7 @@ pub(crate) mod pictures;
 #[cfg(feature = "suite")]
 pub(crate) mod stories;
 
-use self::pictures::{PageMetrics, PagePictures, detail_needed, page_stores, picture_options};
+use self::pictures::{PAGE_MAX_SIDE, PageMetrics, PagePictures, detail_needed, page_stores, picture_options};
 use super::access::AccessDescriber;
 use super::view_rulers::nearest_beside;
 use crate::layout::{
@@ -494,6 +494,11 @@ pub struct PageView<'a> {
     turn_per_line_event: bool,
 }
 
+/// Purges all cached page and detail texture stores in `ctx`.
+pub fn purge_page_stores(ctx: &egui::Context) {
+    craft_ui::primitives::textures::purge_stores::<usize>(ctx);
+}
+
 /// How far from the view, in view heights above and below it (and one view width either side), the page view keeps a
 /// page's picture once it has scrolled out: one screen ahead and behind keeps nearby scrolling warm without pinning
 /// multiple offscreen HiDPI pages.
@@ -959,6 +964,7 @@ struct Memory {
     discrete_thumb: Option<ThumbPosition>,
     layout: Option<(LayoutKey, Arc<Placed>)>,
     offset: Option<(f64, f64)>,
+    last_wheel_secs: Option<f64>,
 }
 
 /// The mapping between the layout's screen points and the canvas view's document units: the view shows the shown
@@ -1248,6 +1254,14 @@ fn run_pass(
         let ratio = shown.zoom / drawn_frame.zoom;
         let pointer_zoom = zooming || ratio != 1.0;
         let travel = travel_of(mem.offset, want, wheel.as_ref());
+        let now_secs = ui.ctx().input(|i| i.time);
+        if wheel.is_some_and(|w| !zooming && w.scroll != Vec2::ZERO) {
+            mem.last_wheel_secs = Some(now_secs);
+        }
+        let wheel_settling = mem.last_wheel_secs.is_some_and(|t| now_secs >= t && now_secs - t < 0.20);
+        if wheel_settling {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(210));
+        }
 
         let seen = shown.visible();
         let in_view = DocRect::new(
@@ -1391,7 +1405,7 @@ fn run_pass(
         // The part in view waits while the view zooms or moves.
         let pictures = PagePictures::new(source, &pages, cx.id, paper)
             .label(words.text.clone())
-            .hold_detail(pointer_zoom || travel != 0.0 || bar_drag)
+            .hold_detail(pointer_zoom || travel != 0.0 || bar_drag || wheel_settling)
             .gapless(!state.page_gaps);
         match describer {
             Some(describer) => pictures.describer(describer).show_at(ui, cx.rect),
@@ -1413,14 +1427,15 @@ fn run_pass(
         held_pages.sort_unstable();
         held_pages.dedup();
         thumbs.retain(&ctx, |page| held_pages.binary_search(page).is_ok());
-        let side = texture_side(&ctx);
+        let detail_side = texture_side(&ctx);
+        let base_side = detail_side.min(PAGE_MAX_SIDE);
         let detail_pages: Vec<usize> = pages
             .iter()
             .filter_map(|placed| {
                 let (top, bottom) = placed.band;
                 let band = Rect::from_min_max(pos2(placed.rect.min.x, placed.rect.min.y + top), pos2(placed.rect.max.x, placed.rect.min.y + bottom))
                     .intersect(cx.rect.intersect(ui.clip_rect()));
-                detail_needed(placed.rect, band, side, ppp).then_some(placed.page)
+                detail_needed(placed.rect, band, base_side, detail_side, ppp).then_some(placed.page)
             })
             .collect();
         details.retain(&ctx, |page| detail_pages.contains(page));

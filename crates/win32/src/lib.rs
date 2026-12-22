@@ -175,6 +175,38 @@ extern "system" fn procedure(window: w::HWND, message: co::WM, wparam: usize, lp
 type DpiForWindow = unsafe extern "system" fn(window: *mut c_void) -> u32;
 /// `GetDpiForMonitor` (shcore, Windows 8.1 and later).
 type DpiForMonitor = unsafe extern "system" fn(monitor: *mut c_void, kind: i32, x: *mut u32, y: *mut u32) -> i32;
+/// `GetProcessHeap` (kernel32).
+type GetProcessHeapFn = unsafe extern "system" fn() -> *mut c_void;
+/// `HeapCompact` (kernel32).
+type HeapCompactFn = unsafe extern "system" fn(heap: *mut c_void, flags: u32) -> usize;
+
+static HEAP_COMPACT: LazyLock<Option<(GetProcessHeapFn, HeapCompactFn)>> = LazyLock::new(|| {
+    let kernel32 = w::HINSTANCE::GetModuleHandle(Some("kernel32.dll")).ok()?;
+    let get_heap = kernel32.GetProcAddress("GetProcessHeap").ok()?;
+    let compact = kernel32.GetProcAddress("HeapCompact").ok()?;
+    // SAFETY: `GetProcessHeap` and `HeapCompact` are kernel32 entry points matching the declared `extern "system"`
+    // signatures, and kernel32 stays loaded for the lifetime of the process.
+    Some(unsafe {
+        (
+            transmute::<*const c_void, GetProcessHeapFn>(get_heap),
+            transmute::<*const c_void, HeapCompactFn>(compact),
+        )
+    })
+});
+
+/// Attempts to coalesce and decommit free blocks on the process's default Windows heap. Returns the largest
+/// committed free block reported by `HeapCompact`, or `0` if unavailable or failed.
+pub fn compact_process_heap() -> usize {
+    let Some((get_heap, compact)) = *HEAP_COMPACT else {
+        return 0;
+    };
+    // SAFETY: `get_heap` returns the default process heap handle (or null on failure), and `compact` accepts that
+    // live process heap handle with `flags = 0`.
+    unsafe {
+        let heap = get_heap();
+        if heap.is_null() { 0 } else { compact(heap, 0) }
+    }
+}
 
 /// Looked up at run time: a static import of a function the system lacks stops the exe from loading at all.
 static DPI_FOR_WINDOW: LazyLock<Option<DpiForWindow>> = LazyLock::new(|| {
@@ -274,5 +306,10 @@ mod tests {
     #[test]
     fn a_window_tells_its_system_dpi() {
         assert!(system_dpi(&w::HWND::GetDesktopWindow()).is_some_and(|dpi| dpi > 0));
+    }
+
+    #[test]
+    fn process_heap_compacts_safely() {
+        let _ = compact_process_heap();
     }
 }

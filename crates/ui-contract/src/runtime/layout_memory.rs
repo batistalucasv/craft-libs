@@ -2447,6 +2447,10 @@ pub(crate) mod guard {
             "primitives::textures::store::Stores",
             "texture stores: cache; a key's picture at a revision is the same whichever run asks, renders or uploads it",
         ),
+        (
+            "primitives::textures::store::GlobalBytes",
+            "cross-store texture budget ledger: cache accounting per context",
+        ),
         ("primitives::textures::loader::Pools", "texture loaders: cache; one per salt, made on first use, and the store's uploads"),
         ("primitives::textures::thumbnails::Hubs", "thumbnails: cache; one per salt, made on first use, and its per-frame render budget"),
         ("fonts::document::Registry", "document faces: cache; a face loads the same whichever run asks, and its repaint request is harmless"),

@@ -82,6 +82,18 @@ pub use list::{Closed, WindowId, WindowList};
 pub use lock_state::caps_lock;
 pub use menu::{Document, MenuEntry, WindowMenu};
 
+/// Coalesces and decommits free blocks in the default process heap on Windows when idle (`0` on other platforms).
+pub fn compact_process_heap() -> usize {
+    #[cfg(windows)]
+    {
+        craft_win32::compact_process_heap()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// The environment-variable prefix an app overrides the frame with: `<PREFIX>_TITLEBAR`.
 ///
 /// `Prefix::default()` is `CRAFT`, so `CRAFT_TITLEBAR`. An app that wants its own name passes

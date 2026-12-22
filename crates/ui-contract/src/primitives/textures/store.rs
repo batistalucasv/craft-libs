@@ -101,7 +101,7 @@ impl TextureStoreOptions {
         Self::with_budget(32 * MIB, 512)
     }
 
-    /// Document pages: 64 MiB and 32 entries.
+    /// Document pages: up to 64 MiB per store and 32 entries, bounded globally across stores by `GlobalBytes`.
     pub const fn pages() -> Self {
         Self::with_budget(64 * MIB, 32)
     }
@@ -421,6 +421,54 @@ struct Inner<K> {
     doomed: Vec<(Picture, Option<Attachment>)>,
 }
 
+/// Cross-store texture byte ceiling per context (`64 MiB`).
+const GLOBAL_TEXTURE_BUDGET_BYTES: usize = 64 * MIB;
+
+type GlobalEvictor = Arc<dyn Fn(&Context, usize, u64) -> usize + Send + Sync>;
+
+/// Per-context cross-store byte accounting for bounded texture stores.
+#[derive(Default)]
+struct GlobalBytes {
+    by_salt: HashMap<u64, usize>,
+    evictors: HashMap<u64, GlobalEvictor>,
+}
+
+impl GlobalBytes {
+    fn total(&self) -> usize {
+        self.by_salt.values().copied().fold(0usize, usize::saturating_add)
+    }
+}
+
+/// Drops all cached entries and packed atlas pages across every [`TextureStore<K>`] in `ctx`.
+pub fn purge_stores<K: TextureKey>(ctx: &Context) {
+    let (salts, doomed) = memory::with(ctx, |stores: &mut Stores<K>| {
+        let mut salts = Vec::with_capacity(stores.by_salt.len());
+        let mut doomed = Vec::new();
+        for (&salt, inner) in stores.by_salt.iter_mut() {
+            let keys: Vec<K> = inner.entries.keys().cloned().collect();
+            for key in &keys {
+                inner.remove(key);
+            }
+            while !inner.pages.is_empty() {
+                inner.drop_page(inner.pages.len() - 1);
+            }
+            doomed.extend(std::mem::take(&mut inner.doomed));
+            if inner.options.budget.max_bytes != usize::MAX {
+                salts.push((salt, inner.bytes));
+            }
+        }
+        (salts, doomed)
+    });
+    drop(doomed);
+    if !salts.is_empty() {
+        memory::with(ctx, |global: &mut GlobalBytes| {
+            for (salt, bytes) in salts {
+                global.by_salt.insert(salt, bytes);
+            }
+        });
+    }
+}
+
 /// The stores of one context and key type, by salt.
 struct Stores<K> {
     by_salt: HashMap<u64, Inner<K>>,
@@ -518,16 +566,75 @@ impl<K: TextureKey> TextureStore<K> {
         self.salt
     }
 
-    /// Runs `f` on the store's state under the service lock, then frees the textures `f` removed. `f` makes no
-    /// call that reaches the context.
+    /// Runs `f` on the store's state under the service lock, then frees the textures `f` removed
+    /// and enforces the per-context global byte ceiling outside any store lock.
     fn with<R>(&self, ctx: &Context, f: impl FnOnce(&mut Inner<K>) -> R) -> R {
-        let (out, doomed) = memory::with(ctx, |stores: &mut Stores<K>| {
+        let bounded = self.options.budget.max_bytes != usize::MAX;
+        let (out, doomed, bytes_now) = memory::with(ctx, |stores: &mut Stores<K>| {
             let inner = stores.by_salt.entry(self.salt).or_insert_with(|| Inner::new(Arc::clone(&self.name), self.options));
             let out = f(inner);
-            (out, std::mem::take(&mut inner.doomed))
+            (out, std::mem::take(&mut inner.doomed), bounded.then_some(inner.bytes))
         });
         drop(doomed);
+        if let Some(bytes) = bytes_now {
+            self.sync_global_budget(ctx, bytes);
+        }
         out
+    }
+
+    fn sync_global_budget(&self, ctx: &Context, bytes: usize) {
+        let salt = self.salt;
+        let frame = pass::root_frame_nr(ctx);
+        let peers = memory::with(ctx, |global: &mut GlobalBytes| {
+            global.by_salt.insert(salt, bytes);
+            global.evictors.entry(salt).or_insert_with(|| {
+                Arc::new(move |ctx: &Context, excess: usize, frame: u64| {
+                    let (remaining, doomed) = memory::with(ctx, |stores: &mut Stores<K>| {
+                        let Some(inner) = stores.by_salt.get_mut(&salt) else {
+                            return (0, Vec::new());
+                        };
+                        let target = inner.bytes.saturating_sub(excess);
+                        inner.evict_down_to(frame, target);
+                        (inner.bytes, std::mem::take(&mut inner.doomed))
+                    });
+                    drop(doomed);
+                    remaining
+                })
+            });
+            let total = global.total();
+            if total <= GLOBAL_TEXTURE_BUDGET_BYTES {
+                return None;
+            }
+            let excess = total - GLOBAL_TEXTURE_BUDGET_BYTES;
+            let mut others: Vec<(u64, usize, GlobalEvictor)> = global
+                .by_salt
+                .iter()
+                .filter_map(|(&s, &b)| (b > 0).then(|| global.evictors.get(&s).map(|ev| (s, b, Arc::clone(ev)))).flatten())
+                .collect();
+            // Evict from other stores first (largest first), then self if still over budget.
+            others.sort_by(|a, b| (a.0 == salt).cmp(&(b.0 == salt)).then_with(|| b.1.cmp(&a.1)));
+            Some((excess, others))
+        });
+        let Some((mut excess, peers)) = peers else {
+            return;
+        };
+        let mut updates = Vec::new();
+        for (peer_salt, prev_bytes, evictor) in peers {
+            if excess == 0 {
+                break;
+            }
+            let after = evictor(ctx, excess, frame);
+            let freed = prev_bytes.saturating_sub(after);
+            excess = excess.saturating_sub(freed);
+            updates.push((peer_salt, after));
+        }
+        if !updates.is_empty() {
+            memory::with(ctx, |global: &mut GlobalBytes| {
+                for (peer_salt, after) in updates {
+                    global.by_salt.insert(peer_salt, after);
+                }
+            });
+        }
     }
 
     /// What `key` shows for `revision` (see `TextureState`), and marks the entry seen this frame.
@@ -1016,13 +1123,27 @@ impl<K: TextureKey> Inner<K> {
         if self.within_budget() {
             return;
         }
+        self.evict_matching(frame, |inner| inner.within_budget());
+    }
+
+    fn evict_down_to(&mut self, frame: u64, target_bytes: usize) {
+        if self.bytes <= target_bytes {
+            return;
+        }
+        self.evict_matching(frame, |inner| inner.bytes <= target_bytes);
+    }
+
+    fn evict_matching(&mut self, frame: u64, done: impl Fn(&Self) -> bool) {
+        if done(self) {
+            return;
+        }
         let protected = frame.saturating_sub(1);
         let mut units: Vec<(u64, Unit<K>)> =
             self.entries.iter().filter(|(_, entry)| entry.seen < protected).map(|(key, entry)| (entry.seen, Unit::Entry(key.clone()))).collect();
         units.extend(self.pages.iter().filter(|page| page.seen < protected && !page.leased()).map(|page| (page.seen, Unit::Page(page.handle.id()))));
         units.sort_by_key(|(seen, _)| *seen);
         for (_, unit) in units {
-            if self.within_budget() {
+            if done(self) {
                 break;
             }
             match unit {
@@ -1030,7 +1151,7 @@ impl<K: TextureKey> Inner<K> {
                     let page_only = self.entries.get(&key).is_some_and(|entry| {
                         matches!(entry.picture, Picture::Packed { .. }) && entry.attachment.as_ref().is_none_or(|attachment| attachment.bytes == 0)
                     });
-                    if page_only && self.bytes > self.options.budget.max_bytes {
+                    if page_only && !done(self) {
                         continue;
                     }
                     if self.remove(&key) {

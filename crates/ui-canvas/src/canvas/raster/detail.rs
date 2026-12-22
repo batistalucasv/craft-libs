@@ -44,6 +44,11 @@ impl DetailPlan {
         Self::over(bounds, texture_factor(bounds.size(), side), side, device_zoom, visible)
     }
 
+    /// Like [`of`](Self::of), when the base texture is capped at `base_side` while detail tiles may reach `detail_side`.
+    pub fn over_base(bounds: PixelRect, base_side: u32, detail_side: u32, device_zoom: f64, visible: PixelRect) -> Option<DetailPlan> {
+        Self::over(bounds, texture_factor(bounds.size(), base_side), detail_side, device_zoom, visible)
+    }
+
     /// [`of`](Self::of) over a base texture read at `base` pixels per texel, which a wrapping base can make coarser
     /// than the texture side needs.
     fn over(bounds: PixelRect, base: u32, side: u32, device_zoom: f64, visible: PixelRect) -> Option<DetailPlan> {

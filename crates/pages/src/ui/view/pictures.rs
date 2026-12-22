@@ -15,17 +15,25 @@ use craft_ui::primitives::textures::{
 use craft_ui::style::{ComponentStyle, DataColor, StyleCx};
 use egui::{Context, Id, Rect, Response, Vec2, pos2, vec2};
 
-/// The options of the page view's picture stores: textures up to the context's side, kept as pages are.
+/// Maximum pixel side for whole-page thumbnails so HiDPI/zoomed pages activate viewport-cropped `DetailPlan` tiles.
+pub(super) const PAGE_MAX_SIDE: u32 = 2304;
+
+/// Options for the full-page thumbnail store (`PAGE_MAX_SIDE` cap).
 pub(super) fn picture_options(ctx: &Context) -> ThumbnailOptions {
+    ThumbnailOptions::new().max_side(texture_side(ctx).min(PAGE_MAX_SIDE)).store(TextureStoreOptions::pages())
+}
+
+/// Options for the viewport-cropped detail tile store (full `texture_side`).
+fn detail_options(ctx: &Context) -> ThumbnailOptions {
     ThumbnailOptions::new().max_side(texture_side(ctx)).store(TextureStoreOptions::pages())
 }
 
 /// The page view's two picture stores, the one place their keys are made: the page store, of each page's own
-/// picture, and the detail store, of the part in view of a page larger than the texture side (a store of its own, so
+/// picture, and the detail store, of the part in view of a page larger than `PAGE_MAX_SIDE` (a store of its own, so
 /// a page's two regions never share a key). `owner` is the page view's body; the pass asks the page store for the
 /// pages' states and `PagePictures` paints from both.
 pub(super) fn page_stores(ctx: &Context, owner: Id, options: ThumbnailOptions) -> (Thumbnails<usize>, Thumbnails<usize>) {
-    (Thumbnails::in_context(ctx, owner.with("pictures"), options.clone()), Thumbnails::in_context(ctx, owner.with("detail"), options))
+    (Thumbnails::in_context(ctx, owner.with("pictures"), options), Thumbnails::in_context(ctx, owner.with("detail"), detail_options(ctx)))
 }
 
 /// Productivity inter-page gap as a multiple of `space.gap.section`: 18 pt in Compact (Word's gap) and 24 pt in
@@ -217,7 +225,8 @@ impl Component for PagePictures<'_> {
         let ctx = painter.painter.ctx().clone();
         let base = painter.painter.clone();
         let inside = base.clip_rect();
-        let side = texture_side(&ctx);
+        let detail_side = texture_side(&ctx);
+        let base_side = detail_side.min(PAGE_MAX_SIDE);
         let (thumbs, details) = page_stores(&ctx, self.owner, picture_options(&ctx));
         details.hold(self.hold_detail);
         let ppp = painter.pixels_per_point();
@@ -227,15 +236,27 @@ impl Component for PagePictures<'_> {
             let band = Rect::from_min_max(pos2(placed.rect.min.x, placed.rect.min.y + top), pos2(placed.rect.max.x, placed.rect.min.y + bottom))
                 .intersect(inside);
             painter.painter = base.with_clip_rect(band);
-            let (target, fit) = texel_aligned(placed.rect, &placed.picture, ppp, self.gapless);
-            thumbs.paint(&painter, target, &placed.picture, &paint.fit(fit));
-            if let Some(detail) = Detail::of(placed.rect, band, side, ppp) {
+            let detail = Detail::of(placed.rect, band, base_side, detail_side, ppp).map(|detail| {
                 let state = details.state(&ctx, self.source, &placed.page, &detail.request, Priority::VISIBLE);
+                (detail, state)
+            });
+            let covered = detail.as_ref().is_some_and(|(detail, state)| {
+                matches!(state, TextureState::Ready(_))
+                    && detail.rect.min.x <= band.min.x + 1.0
+                    && detail.rect.min.y <= band.min.y + 1.0
+                    && detail.rect.max.x >= band.max.x - 1.0
+                    && detail.rect.max.y >= band.max.y - 1.0
+            });
+            if !covered {
+                let (target, fit) = texel_aligned(placed.rect, &placed.picture, ppp, self.gapless);
+                thumbs.paint(&painter, target, &placed.picture, &paint.fit(fit));
+            }
+            if let Some((detail, state)) = detail
+                && matches!(state, TextureState::Ready(_))
+            {
                 // Only a picture of this region: another region's stand-in would sit in the wrong place.
-                if matches!(state, TextureState::Ready(_)) {
-                    let (target, fit) = texel_aligned(detail.rect, &state, ppp, false);
-                    details.paint(&painter, target, &state, &paint.fit(fit));
-                }
+                let (target, fit) = texel_aligned(detail.rect, &state, ppp, false);
+                details.paint(&painter, target, &state, &paint.fit(fit));
             }
         }
     }
@@ -281,9 +302,9 @@ fn texel_aligned(rect: Rect, picture: &TextureState, ppp: f32, cover_edges: bool
     (Rect::from_min_max(pos2(min_px.x / ppp, min_px.y / ppp), pos2((min_px.x + texels.x) / ppp, (min_px.y + texels.y) / ppp)), ThumbFit::Contain)
 }
 
-/// Whether `page` at `shown` needs a detail texture on a device with `side` max texture side.
-pub(super) fn detail_needed(page: Rect, shown: Rect, side: u32, ppp: f32) -> bool {
-    Detail::of(page, shown, side, ppp).is_some()
+/// Whether `page` at `shown` needs a detail texture when full-page thumbs cap at `base_side` and details at `detail_side`.
+pub(super) fn detail_needed(page: Rect, shown: Rect, base_side: u32, detail_side: u32, ppp: f32) -> bool {
+    Detail::of(page, shown, base_side, detail_side, ppp).is_some()
 }
 
 /// The picture of the part of a page in view, for a page larger than the texture side.
@@ -294,10 +315,10 @@ struct Detail {
 }
 
 impl Detail {
-    /// The detail for `page` (its screen rectangle) of which `shown` is in view, with textures of at most `side`
-    /// pixels: [`DetailPlan`] over the page's size in device pixels, `None` when the page's own picture is as fine as
-    /// the screen.
-    fn of(page: Rect, shown: Rect, side: u32, ppp: f32) -> Option<Detail> {
+    /// The detail for `page` (its screen rectangle) of which `shown` is in view, with full-page thumbnails capped at
+    /// `base_side` and detail tiles at `detail_side`: [`DetailPlan`] over the page's size in device pixels, `None` when
+    /// the page's own picture is as fine as the screen.
+    fn of(page: Rect, shown: Rect, base_side: u32, detail_side: u32, ppp: f32) -> Option<Detail> {
         let seen = page.intersect(shown);
         if !(seen.width() > 0.0 && seen.height() > 0.0 && ppp > 0.0) {
             return None;
@@ -314,7 +335,7 @@ impl Detail {
             px(seen.max.y, page.min.y, true),
         );
         // One page pixel is one device pixel, so the plan's zoom is 1.
-        let plan = DetailPlan::of(PixelRect::of_size(size), side, 1.0, visible)?;
+        let plan = DetailPlan::over_base(PixelRect::of_size(size), base_side, detail_side, 1.0, visible)?;
         let r = plan.region;
         let (w, h) = (size.width as f32, size.height as f32);
         let part = Rect::from_min_max(pos2(r.x0 as f32 / w, r.y0 as f32 / h), pos2(r.x1 as f32 / w, r.y1 as f32 / h));

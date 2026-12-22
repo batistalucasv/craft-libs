@@ -66,6 +66,6 @@ pub use thumbnails::{
 };
 pub use view::{
     GoTo, GoToPlace, PICTURE_REACH, PageBody, PageInsets, PageRegion, PageRevision, PageSnap, PageSource, PageView, PageViewOutput, PageViewState,
-    PageViewWords, PlacedPage,
+    PageViewWords, PlacedPage, purge_page_stores,
 };
 pub use view_rulers::{PageViewRulers, PageViewRulersOutput, RulerOrigin, RulerSpan, ruler_origin};
