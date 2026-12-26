@@ -98,7 +98,8 @@ fn clip_rect(v: &str) -> Option<[f32; 4]> {
 
 /// A `style:mirror` value: `none`, or `horizontal` (left to right) and `vertical` (top to bottom),
 /// either or both. Mirroring on left or right pages only (`horizontal-on-odd`, `-on-even`) has no
-/// WordCraft form and is not read.
+/// WordCraft form and is not read; a picture inheriting it from the file's kept `Graphics` style
+/// is saved still inheriting it (see `kept::inherited_page_mirror`).
 fn mirror(v: &str) -> (bool, bool) {
     let says = |k: &str| v.split_whitespace().any(|w| w == k);
     (says("horizontal"), says("vertical"))

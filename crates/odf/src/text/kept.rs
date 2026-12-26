@@ -204,6 +204,36 @@ pub(super) fn defined(xml: &str, def: &str) -> bool {
     })
 }
 
+/// What the file's kept `Graphics` style (over its parents, then the graphic family's default
+/// style) hands a picture's written style that derives from it as `style:mirror`, when that has a
+/// side-dependent form (`horizontal-on-odd`, `horizontal-on-even`): the flip it reads as
+/// (`horizontal`, `vertical`) alongside. `None` when it says no such form. WordCraft's model has
+/// no form for the page-dependent flip, so a picture that inherits it is written without saying
+/// its own `style:mirror` when the model's flip is the one read of it.
+pub(super) fn inherited_page_mirror(defs: &BTreeMap<String, Arc<str>>) -> Option<(bool, bool)> {
+    let mirror_of = |def: &str| {
+        let at = def.find("<style:graphic-properties")?;
+        raw_attr(def.get(at..)?.split('>').next()?, "style:mirror").map(|v| attr_text(v).into_owned())
+    };
+    let mut name = Some("Graphics".to_string());
+    let mut seen = BTreeSet::new();
+    let mut value = None;
+    while let Some(n) = name.take() {
+        let Some(def) = defs.get(&format!("common:{n}|graphic")) else { break };
+        if !seen.insert(n) {
+            break;
+        }
+        if let Some(m) = mirror_of(def) {
+            value = Some(m);
+            break;
+        }
+        name = def.split('>').next().and_then(|tag| raw_attr(tag, "style:parent-style-name")).map(|p| attr_text(p).into_owned());
+    }
+    let value = value.or_else(|| defs.get("common~style:default-style~graphic").and_then(|d| mirror_of(d)))?;
+    let says = |k: &str| value.split_whitespace().any(|w| w == k);
+    value.split_whitespace().any(|w| w.starts_with("horizontal-on-")).then(|| (says("horizontal"), says("vertical")))
+}
+
 /// An attribute's value as it reads, however XML spells it (`O'Brien`, `O&apos;Brien`).
 pub(super) fn attr_text(raw: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(craft_xml::unescape(raw))

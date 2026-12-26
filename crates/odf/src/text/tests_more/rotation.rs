@@ -173,6 +173,43 @@ fn graphic_default_style_mirror_is_inherited_and_can_be_cancelled_across_regener
     assert_eq!(flips(&import(&reexported).unwrap()), [(true, false), (false, false)]);
 }
 
+/// A picture that inherits mirroring on odd or even pages (which the model has no form for) from the
+/// kept `Graphics` style, or the graphic default, still does after its paragraph is rewritten,
+/// where its flip is the one read of it; a flip the file's style doesn't give is written.
+#[test]
+fn an_edited_pictures_page_dependent_mirroring_is_inherited_still() {
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 64]].concat();
+    let content = format!(
+        r#"<office:document-content {NS_T} {NS_D}><office:automatic-styles><style:style style:name="plain" style:family="graphic" style:parent-style-name="Graphics"/><style:style style:name="flipped" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:mirror="horizontal"/></style:style></office:automatic-styles><office:body><office:text><text:p>text<draw:frame draw:style-name="plain" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="flipped" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p></office:text></office:body></office:document-content>"#
+    );
+    let flips = |d: &Document| placed(d).into_iter().map(|(_, _, flips, _)| flips).collect::<Vec<_>>();
+    for (common, expected) in [
+        (
+            r#"<style:style style:name="Graphics" style:family="graphic"><style:graphic-properties style:mirror="horizontal-on-odd"/></style:style>"#,
+            (false, false),
+        ),
+        (
+            r#"<style:style style:name="Graphics" style:family="graphic"><style:graphic-properties style:mirror="vertical horizontal-on-even"/></style:style>"#,
+            (false, true),
+        ),
+        (
+            r#"<style:default-style style:family="graphic"><style:graphic-properties style:mirror="horizontal-on-odd"/></style:default-style><style:style style:name="Graphics" style:family="graphic"/>"#,
+            (false, false),
+        ),
+    ] {
+        let styles = format!(r#"<office:document-styles {NS_T} {NS_D}><office:styles>{common}</office:styles></office:document-styles>"#);
+        let mut d = import(&zip_of(&[("content.xml", content.as_bytes()), ("styles.xml", styles.as_bytes()), ("Pictures/a.png", &png)])).unwrap();
+        assert_eq!(flips(&d), [expected, (true, false)], "{common}");
+        d.insert_text(&craft_wordmodel::Pos::body(0, 0), "Edited ", &Default::default()).unwrap();
+        let saved = export(&d).unwrap();
+        let written = content_of(&saved);
+        assert!(!written.contains("draw:style-name=\"plain\""), "written from the model");
+        assert!(!written.contains(r#"style:mirror="none""#), "the inherited flip isn't cancelled: {common}");
+        assert!(crate::text::tests::styles_of(&saved).contains("-on-"), "the file's style is kept");
+        assert_eq!(flips(&import(&saved).unwrap()), [expected, (true, false)], "{common}");
+    }
+}
+
 /// Picture mirroring resolves past the 16-style `Styles::chain` cap, while a nearer `none` wins.
 #[test]
 fn picture_mirror_resolves_past_16_style_ancestors() {
