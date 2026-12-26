@@ -1122,6 +1122,11 @@ fn widows(a: &Attrs) -> Option<bool> {
     (w.is_some() || o.is_some()).then(|| w.unwrap_or(0) > 0 || o.unwrap_or(0) > 0)
 }
 
+/// Most styles kept in [`Styles::map`] (hostile input).
+const MAX_STYLES: usize = 100_000;
+/// Most graphic style ancestors walked by [`Styles::frame_mirror`] (past [`Styles::chain`]'s 16,
+/// still bounded on hostile input).
+const MAX_MIRROR_CHAIN: usize = 1024;
 /// Most font faces kept from `office:font-face-decls` (hostile input).
 const MAX_FACES: usize = 10_000;
 
@@ -1299,7 +1304,7 @@ impl Styles {
                 "default-style" if q.starts_with("style:") => (in_default, in_graphic_default, in_table_default) = (false, false, None),
                 "style" if q.starts_with("style:") => {
                     if let Some((n, s)) = cur.take()
-                        && self.map.len() < 100_000
+                        && self.map.len() < MAX_STYLES
                     {
                         self.map.insert(n, s);
                     }
@@ -1643,9 +1648,10 @@ impl Styles {
         self.chain(name).iter().filter_map(|(_, s)| s.graphic.as_ref()).fold(super::frames::Graphic::default(), |g, p| g.or(p))
     }
 
-    /// A frame's mirroring (`style:mirror`) across its full graphic style chain (nearest explicit
-    /// value, including `none`), falling back to `<style:default-style style:family="graphic">`.
-    /// Results are memoized per style name so repeated frames reuse resolved chains in O(1).
+    /// A frame's mirroring (`style:mirror`) across its graphic style chain up to
+    /// [`MAX_MIRROR_CHAIN`] ancestors (nearest explicit value, including `none`), falling back to
+    /// `<style:default-style style:family="graphic">`. Results are memoized per style name so
+    /// repeated frames reuse resolved chains in O(1).
     pub(super) fn frame_mirror(&self, name: Option<&str>) -> (bool, bool) {
         let default = self.default_graphic.mirror.unwrap_or_default();
         let Some(name) = name else { return default };
@@ -1661,7 +1667,7 @@ impl Styles {
             if let Some(&m) = cache.get(n) {
                 break m;
             }
-            if !seen.insert(n) {
+            if path.len() >= MAX_MIRROR_CHAIN || !seen.insert(n) {
                 break default;
             }
             let Some(s) = self.map.get(n) else { break default };

@@ -326,15 +326,16 @@ impl Writer {
     fn image_frame(&mut self, img: &model::Img, place: Place<'_>, inner: &str, out: &mut String) {
         let n = self.pictures.len();
         let clip = clip_attr(img);
-        // An object's frame isn't a picture to mirror (nor is one read as mirrored). A picture that
-        // isn't mirrored says so: the file's own Graphics style, kept, may mirror. Where that style
-        // mirrors on odd or even pages (which the model has no form for) and the picture's flip is
-        // the one read of it, the picture inherits it, as it did before, rather than cancel it.
-        let flips = place.float().map_or((false, false), |f| (f.flip_h, f.flip_v));
-        let mirror = if img.object.is_some() || crate::text::kept::inherited_page_mirror(&self.kept_defs) == Some(flips) {
+        // An object's frame isn't a picture to mirror (nor is one read as mirrored). Regenerated
+        // pictures always emit explicit `style:mirror` (including `none` when unflipped): the model
+        // cannot distinguish explicit `none` from an unsupported inherited `horizontal-on-odd`/
+        // `-on-even`, so emitting `none` guarantees explicit cancellation is never lost against a
+        // kept `Graphics` or default graphic style (unedited paragraphs keep the original markup).
+        let mirror = if img.object.is_some() {
             ""
         } else {
-            crate::text::frames::mirror_attr(flips.0, flips.1)
+            let (fh, fv) = place.float().map_or((false, false), |f| (f.flip_h, f.flip_v));
+            crate::text::frames::mirror_attr(fh, fv)
         };
         // Always placed by a style: in line, standing on the baseline (LibreOffice puts a frame
         // with no placement at the line's top).

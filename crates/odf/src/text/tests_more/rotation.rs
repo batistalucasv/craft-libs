@@ -173,17 +173,24 @@ fn graphic_default_style_mirror_is_inherited_and_can_be_cancelled_across_regener
     assert_eq!(flips(&import(&reexported).unwrap()), [(true, false), (false, false)]);
 }
 
-/// A picture that inherits mirroring on odd or even pages (which the model has no form for) from the
-/// kept `Graphics` style, or the graphic default, still does after its paragraph is rewritten,
-/// where its flip is the one read of it; a flip the file's style doesn't give is written.
+/// Unedited paragraphs keep inherited odd/even mirroring (`horizontal-on-odd`, `-on-even`) from
+/// `Graphics` or graphic default-style via kept markup; regenerated paragraphs always emit
+/// explicit `style:mirror` so explicit `none` cancellation is preserved alongside inherited odd/even
+/// and explicit `horizontal` frames.
 #[test]
-fn an_edited_pictures_page_dependent_mirroring_is_inherited_still() {
+fn page_dependent_mirroring_keeps_unedited_and_explicit_none_wins_on_regeneration() {
     let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 64]].concat();
+    let frame = |style: &str| {
+        format!(
+            r#"<draw:frame draw:style-name="{style}" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame>"#
+        )
+    };
+    let frames = format!("{}{}{}", frame("plain"), frame("undone"), frame("flipped"));
     let content = format!(
-        r#"<office:document-content {NS_T} {NS_D}><office:automatic-styles><style:style style:name="plain" style:family="graphic" style:parent-style-name="Graphics"/><style:style style:name="flipped" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:mirror="horizontal"/></style:style></office:automatic-styles><office:body><office:text><text:p>text<draw:frame draw:style-name="plain" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="flipped" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p></office:text></office:body></office:document-content>"#
+        r#"<office:document-content {NS_T} {NS_D}><office:automatic-styles><style:style style:name="plain" style:family="graphic" style:parent-style-name="Graphics"/><style:style style:name="undone" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:mirror="none"/></style:style><style:style style:name="flipped" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:mirror="horizontal"/></style:style></office:automatic-styles><office:body><office:text><text:p>Kept {frames}</text:p><text:p>Edit {frames}</text:p></office:text></office:body></office:document-content>"#
     );
     let flips = |d: &Document| placed(d).into_iter().map(|(_, _, flips, _)| flips).collect::<Vec<_>>();
-    for (common, expected) in [
+    for (common, plain_flip) in [
         (
             r#"<style:style style:name="Graphics" style:family="graphic"><style:graphic-properties style:mirror="horizontal-on-odd"/></style:style>"#,
             (false, false),
@@ -199,18 +206,43 @@ fn an_edited_pictures_page_dependent_mirroring_is_inherited_still() {
     ] {
         let styles = format!(r#"<office:document-styles {NS_T} {NS_D}><office:styles>{common}</office:styles></office:document-styles>"#);
         let mut d = import(&zip_of(&[("content.xml", content.as_bytes()), ("styles.xml", styles.as_bytes()), ("Pictures/a.png", &png)])).unwrap();
-        assert_eq!(flips(&d), [expected, (true, false)], "{common}");
-        d.insert_text(&craft_wordmodel::Pos::body(0, 0), "Edited ", &Default::default()).unwrap();
+        let expected = [plain_flip, (false, false), (true, false), plain_flip, (false, false), (true, false)];
+        assert_eq!(flips(&d), expected, "{common}");
+
+        // Edit only the second paragraph so the first stays kept and the second regenerates.
+        d.insert_text(&craft_wordmodel::Pos::body(1, 0), "Edited ", &Default::default()).unwrap();
         let saved = export(&d).unwrap();
         let written = content_of(&saved);
-        assert!(!written.contains("draw:style-name=\"plain\""), "written from the model");
-        assert!(!written.contains(r#"style:mirror="none""#), "the inherited flip isn't cancelled: {common}");
+        // Unedited first paragraph keeps its original frame style inheriting odd/even mirroring.
+        assert!(written.contains(r#"draw:style-name="plain""#), "unedited paragraph stays kept: {common}");
+        // Regenerated second paragraph emits explicit `none` for unflipped frames (explicit `none`
+        // and unsupported odd/even) and `horizontal` for flipped ones.
+        let edited_part = written.split("Edited ").nth(1).unwrap();
+        assert!(!edited_part.contains(r#"draw:style-name="plain""#), "written from the model");
+        assert!(!edited_part.contains(r#"draw:style-name="undone""#), "written from the model");
+        let style_names: Vec<&str> =
+            edited_part.match_indices("draw:style-name=\"").map(|(i, _)| edited_part[i + 17..].split('"').next().unwrap()).collect();
+        assert_eq!(style_names.len(), 3, "{edited_part}");
+        let style_def = |name: &str| {
+            let needle = format!(r#"<style:style style:name="{name}""#);
+            let start = written.find(&needle).unwrap();
+            written[start..].split("</style:style>").next().unwrap()
+        };
+        let plain_expected = if plain_flip.1 { r#"style:mirror="vertical""# } else { r#"style:mirror="none""# };
+        assert!(style_def(style_names[0]).contains(plain_expected), "{common}: {}", style_def(style_names[0]));
+        assert!(style_def(style_names[1]).contains(r#"style:mirror="none""#), "explicit none preserved: {common}");
+        assert!(style_def(style_names[2]).contains(r#"style:mirror="horizontal""#), "explicit horizontal preserved: {common}");
         assert!(crate::text::tests::styles_of(&saved).contains("-on-"), "the file's style is kept");
-        assert_eq!(flips(&import(&saved).unwrap()), [expected, (true, false)], "{common}");
+
+        let reopened = import(&saved).unwrap();
+        assert_eq!(flips(&reopened), expected, "{common}");
+        let reexported = export(&reopened).unwrap();
+        assert_eq!(flips(&import(&reexported).unwrap()), expected, "{common}");
     }
 }
 
-/// Picture mirroring resolves past the 16-style `Styles::chain` cap, while a nearer `none` wins.
+/// Picture mirroring resolves past the 16-style `Styles::chain` cap, while a nearer `none` wins,
+/// and cyclic or overly deep chains past `MAX_MIRROR_CHAIN` stop safely at the default.
 #[test]
 fn picture_mirror_resolves_past_16_style_ancestors() {
     let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 64]].concat();
@@ -220,12 +252,19 @@ fn picture_mirror_resolves_past_16_style_ancestors() {
         auto.push_str(&format!(r#"<style:style style:name="s{i}" style:family="graphic" style:parent-style-name="s{}"/>"#, i - 1));
     }
     auto.push_str(r#"<style:style style:name="cancelled" style:family="graphic" style:parent-style-name="s20"><style:graphic-properties style:mirror="none"/></style:style>"#);
+    auto.push_str(r#"<style:style style:name="cycle_a" style:family="graphic" style:parent-style-name="cycle_b"/>"#);
+    auto.push_str(r#"<style:style style:name="cycle_b" style:family="graphic" style:parent-style-name="cycle_a"/>"#);
+    let mut deep =
+        String::from(r#"<style:style style:name="d0" style:family="graphic"><style:graphic-properties style:mirror="horizontal"/></style:style>"#);
+    for i in 1..=1030 {
+        deep.push_str(&format!(r#"<style:style style:name="d{i}" style:family="graphic" style:parent-style-name="d{}"/>"#, i - 1));
+    }
     let content = format!(
-        r#"<office:document-content {NS_T} {NS_D}><office:automatic-styles>{auto}</office:automatic-styles><office:body><office:text><text:p><draw:frame draw:style-name="s20" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="cancelled" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p></office:body></office:document-content>"#
+        r#"<office:document-content {NS_T} {NS_D}><office:automatic-styles>{auto}{deep}</office:automatic-styles><office:body><office:text><text:p><draw:frame draw:style-name="s20" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="cancelled" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="cycle_a" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame><draw:frame draw:style-name="d1030" text:anchor-type="as-char" svg:width="2in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p></office:body></office:document-content>"#
     );
     let d = import(&zip_of(&[("content.xml", content.as_bytes()), ("Pictures/a.png", &png)])).unwrap();
     let flips: Vec<_> = placed(&d).into_iter().map(|(_, _, flips, _)| flips).collect();
-    assert_eq!(flips, [(true, false), (false, false)]);
+    assert_eq!(flips, [(true, false), (false, false), (false, false), (false, false)]);
 }
 
 #[test]

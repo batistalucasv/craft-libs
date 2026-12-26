@@ -98,15 +98,18 @@ fn clip_rect(v: &str) -> Option<[f32; 4]> {
 
 /// A `style:mirror` value: `none`, or `horizontal` (left to right) and `vertical` (top to bottom),
 /// either or both. Mirroring on left or right pages only (`horizontal-on-odd`, `-on-even`) has no
-/// WordCraft form and is not read; a picture inheriting it from the file's kept `Graphics` style
-/// is saved still inheriting it (see `kept::inherited_page_mirror`).
+/// WordCraft form and is not read; unedited paragraphs keep it via kept markup, while regenerated
+/// pictures always write explicit `style:mirror` (see `mirror_attr`) so explicit `none`
+/// cancellation is preserved against any kept parent or default graphic style.
 fn mirror(v: &str) -> (bool, bool) {
     let says = |k: &str| v.split_whitespace().any(|w| w == k);
     (says("horizontal"), says("vertical"))
 }
 
 /// The `style:mirror` of a picture flipped left to right (`h`) or top to bottom (`v`); `none`
-/// for one that isn't, undoing its parent style's.
+/// for one that isn't, always written on regenerated pictures so explicit cancellation is
+/// preserved against a kept `Graphics` or default graphic style (including `horizontal-on-odd`,
+/// `-on-even`).
 pub(super) fn mirror_attr(h: bool, v: bool) -> &'static str {
     match (h, v) {
         (true, true) => " style:mirror=\"vertical horizontal\"",
